@@ -7,7 +7,8 @@ Wire protocol 3 (frozen): `<runtime.cache.dir>/unbake-pool-3/` holds `slot-<n>.l
 `slot-express.lock` (one slot beyond the budget, for a command with at most `EXPRESS_AT` chunks), `cmd-<pid>.lock` (a
 live command, holding its demand, its budget and a trailing `p` for the priority job), `wait-<rank><ns>-<pid>` (the
 queue for a free slot; rank 0 is the priority job's, 1 everyone else's), `wake` (the one file whose write-close wakes
-every waiter) and `waits.jsonl` (one line per wait of a minute or more, with the `project` that waited).
+every waiter; lock files are opened for writing, as NFS requires, and their closes wake nobody) and
+`waits.jsonl` (one line per wait of a minute or more, with the `project` that waited).
 `UNBAKE_CORES` hands a held share to a child. Named capacities are new files (`cap-<name>/token-<n>.lock`) that no
 older process reads.
 
@@ -55,7 +56,9 @@ EXPRESS_AT = 2
 REBALANCE = 0.5  # seconds between looks at the other commands while a make feeder works
 CAPACITY_RECHECK = 5.0  # seconds: a capacity waiter also looks again in case a holder died before it wrote its pid
 DEAD_AFTER = 60.0  # seconds a command's lock file must be old before a free one is known to be a finished command's
-_IN_CHANGES = 0x8 | 0x80 | 0x100 | 0x200  # IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE: a release or a peer
+_IN_CHANGES = 0x80 | 0x100 | 0x200  # IN_MOVED_TO | IN_CREATE | IN_DELETE of a directory: a new peer or a finished one
+_IN_WAKE = 0x8  # IN_CLOSE_WRITE of the `wake` file alone: every lock file is opened for writing (NFS needs it), so a
+# write-close of any other file is only a probe closing and must wake nobody
 _IN_FLAGS = 0o4000 | 0o2000000  # IN_NONBLOCK | IN_CLOEXEC
 _NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -82,9 +85,10 @@ def memory_slots(task_memory: int, reserve: int) -> int:
 
 def _busy(path: Path) -> bool:
     """Whether a live command holds `path`. A free lock of a command that finished long ago is removed, so the files of
-    thousands of past commands are never opened again by every later acquire."""
+    thousands of past commands are never opened again by every later acquire. The probe opens for writing: NFS turns
+    flock into a byte-range lock, which needs a writable descriptor (anything else fails with EBADF)."""
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
     except FileNotFoundError:
         return False
     try:
@@ -118,12 +122,19 @@ def _pidfd(pid: int) -> int | None:
         return None
 
 
-def _inotify(*paths: Path) -> int:
-    """One descriptor that turns readable on a write-close, a new file or a removal in any of `paths`."""
+def _inotify(*paths: Path, wake: bool = True) -> int:
+    """One descriptor that turns readable on a new file or a removal in any of `paths` and, with `wake`, on a
+    write-close of the `wake` file in each (made here when missing). Opening and closing a lock file for writing, as
+    every probe does, is an event of neither watch."""
     libc = ctypes.CDLL(None, use_errno=True)
     fd = int(libc.inotify_init1(_IN_FLAGS))
-    for path in paths:
-        if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(path), _IN_CHANGES) < 0:
+    watches = [(path, _IN_CHANGES) for path in paths]
+    if wake:
+        for path in paths:
+            os.close(os.open(path / "wake", os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o600))
+            watches.append((path / "wake", _IN_WAKE))
+    for path, mask in watches:
+        if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
             number = ctypes.get_errno()
             if fd >= 0:
                 os.close(fd)
@@ -134,7 +145,7 @@ def _inotify(*paths: Path) -> int:
 def _drain(base: Path) -> None:
     while True:
         dirs, _ = _foreign(base)
-        watch = _inotify(*dirs)  # watched before the look: a command that ends between the two is not missed
+        watch = _inotify(*dirs, wake=False)  # watched before the look: a command ending between the two is not missed
         try:
             _, live = _foreign(base)
             if not live:
@@ -236,13 +247,14 @@ def _give(slot: io.IOBase) -> None:
 
 
 def _try(path: Path) -> io.FileIO | None:
-    """The slot at `path` held on a read-only descriptor of its own, or None when another command holds it. A probe
-    that loses closes a read-only file, which wakes nobody."""
+    """The slot at `path` held on a read-write descriptor of its own, or None when another command holds it. It is
+    opened for writing because NFS turns flock into a byte-range lock and refuses an exclusive one on a read-only
+    descriptor (EBADF). The write-close of a probe that loses is no event the waiters sleep on (`_inotify`)."""
     try:
-        slot = io.FileIO(str(path), "r")
+        slot = io.FileIO(str(path), "r+")
     except FileNotFoundError:
-        os.close(os.open(path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o600))
-        slot = io.FileIO(str(path), "r")
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600))
+        slot = io.FileIO(str(path), "r+")
     try:
         fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -605,6 +617,7 @@ class Slots:
                         os.pwrite(fd, str(os.getpid()).encode(), 0)
                     finally:
                         os.close(fd)
+                    _signal(directory)  # the pid is what waiters watch: its write-close no longer wakes them itself
                     got.append(slot)
                     return True
             return False

@@ -48,7 +48,7 @@ def pool(rundir: Path) -> Path:
 def test_the_wire_protocol_constants_and_file_formats_are_frozen(rundir, make_runtime, tmp_path):
     assert (slots.PROTOCOL, slots.POOL, slots.WAITS) == (3, "unbake-pool-3", "waits.jsonl")
     assert (slots.CORES_ENV, slots.DEAD_AFTER) == ("UNBAKE_CORES", 60.0)
-    assert (slots._IN_CHANGES, slots._IN_FLAGS) == (0x8 | 0x80 | 0x100 | 0x200, 0o4000 | 0o2000000)
+    assert (slots._IN_CHANGES, slots._IN_WAKE, slots._IN_FLAGS) == (0x80 | 0x100 | 0x200, 0x8, 0o4000 | 0o2000000)
     assert slots.wait_log() == rundir / "unbake-pool-3" / "waits.jsonl"
     mine = slots.Slots(make_runtime(workers=4))
     with mine.cores(3) as granted:
@@ -285,6 +285,7 @@ def test_a_command_waits_for_live_commands_of_another_slot_protocol_to_release(
     def release():
         draining.wait()
         drop(peer)
+        (other / "cmd-1.lock").unlink()  # a release of the old protocols removes the command file
 
     monkeypatch.setattr(slots, "_drain", drain)
     releaser = threading.Thread(target=release)
@@ -305,6 +306,7 @@ def test_a_held_slot_shows_up_as_its_own_wait_stage_naming_the_holders(pool, mak
         for handle in held:
             drop(handle)
         drop(cmd)
+        slots._signal(pool)  # a release always ends with the write-close of `wake`
 
     threading.Timer(0.3, release).start()
     with stages.command("tool", "work", [], tmp_path / "stages.jsonl"), stages.capture() as records:
@@ -700,3 +702,47 @@ def test_library_and_cli_share_declared_locks_across_xdg_roots(
                 process.kill()
                 process.wait()
         drop(old)
+
+
+@pytest.fixture
+def nfs_flock(monkeypatch):
+    """flock as NFS (local_lock=none) does it: an exclusive lock is a byte-range write lock, so a descriptor that is
+    not open for writing fails with EBADF."""
+    real = fcntl.flock
+
+    def flock(target, how: int) -> None:
+        fd = target if isinstance(target, int) else target.fileno()
+        if how & fcntl.LOCK_EX and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+            raise OSError(9, os.strerror(9))
+        real(target, how)
+
+    monkeypatch.setattr(slots.fcntl, "flock", flock)
+
+
+def test_a_slot_is_taken_where_flock_needs_a_writable_descriptor(nfs_flock, pool, make_runtime):
+    slot = slots._try(pool / "slot-0.lock")
+    assert slot is not None
+    assert slots._try(pool / "slot-0.lock") is None  # held: a second take loses, it does not fail
+    assert slots._busy(pool / "slot-0.lock")
+    slots._give(slot)
+    assert not slots._busy(pool / "slot-0.lock")
+    mine = slots.Slots(make_runtime(workers=2))
+    with mine.cores(2) as granted:
+        assert granted == 2
+        assert all(slots._busy(pool / f"slot-{n}.lock") for n in range(2))
+    assert not any(slots._busy(pool / f"slot-{n}.lock") for n in range(2))
+
+
+def test_a_losing_probe_wakes_no_waiter_and_a_signal_wakes_all(pool):
+    path = pool / "slot-0.lock"
+    peer = hold(path)
+    watch = slots._inotify(pool)
+    try:
+        assert slots._try(path) is None  # a write-open and a close of the slot file: no event
+        assert slots._busy(path)
+        assert not select.select([watch], [], [], 0)[0]
+        slots._signal(pool)
+        assert select.select([watch], [], [], 0)[0]
+    finally:
+        os.close(watch)
+        drop(peer)
