@@ -8,6 +8,7 @@ permissions:
   contents: read
 jobs:
   check:
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
